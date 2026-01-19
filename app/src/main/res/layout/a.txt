@@ -1,0 +1,397 @@
+1. Dependências (build.gradle do módulo app)
+Precisamos do Room (banco de dados), Glide (imagens) e Gson (parser de JSON).
+
+Groovy
+
+dependencies {
+    // Room
+    def room_version = "2.6.1"
+    implementation "androidx.room:room-runtime:$room_version"
+    annotationProcessor "androidx.room:room-compiler:$room_version"
+
+    // Glide
+    implementation 'com.github.bumptech.glide:glide:4.16.0'
+    annotationProcessor 'com.github.bumptech.glide:compiler:4.16.0'
+
+    // Gson (para parsear o JSON manualment no Executor)
+    implementation 'com.google.code.gson:gson:2.10.1'
+
+    // Componentes de ciclo de vida (ViewModel/LiveData)
+    implementation 'androidx.lifecycle:lifecycle-viewmodel:2.6.2'
+    implementation 'androidx.lifecycle:lifecycle-livedata:2.6.2'
+
+    // UI Básica (RecyclerView, CardView)
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.cardview:cardview:1.0.0'
+}
+2. Camada de Dados (Model & Room)
+Primeiro, definimos a entidade que representa o personagem e o objeto de resposta da API.
+
+Entity: DisneyCharacter.java
+
+Java
+
+package com.example.disneyapp.model;
+
+import androidx.room.Entity;
+import androidx.room.PrimaryKey;
+import com.google.gson.annotations.SerializedName;
+
+@Entity(tableName = "characters")
+public class DisneyCharacter {
+    @PrimaryKey
+    @SerializedName("_id") // O JSON da API usa "_id"
+    public int id;
+
+    @SerializedName("name")
+    public String name;
+
+    @SerializedName("imageUrl")
+    public String imageUrl;
+
+    // Construtores, Getters e Setters
+    public DisneyCharacter(int id, String name, String imageUrl) {
+        this.id = id;
+        this.name = name;
+        this.imageUrl = imageUrl;
+    }
+}
+Response Wrapper (para o Gson): DisneyResponse.java
+
+Java
+
+package com.example.disneyapp.model;
+import java.util.List;
+
+public class DisneyResponse {
+    public List<DisneyCharacter> data;
+}
+DAO: CharacterDao.java
+
+Java
+
+package com.example.disneyapp.data;
+
+import androidx.room.Dao;
+import androidx.room.Insert;
+import androidx.room.OnConflictStrategy;
+import androidx.room.Query;
+import com.example.disneyapp.model.DisneyCharacter;
+import java.util.List;
+
+@Dao
+public interface CharacterDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    void insertAll(List<DisneyCharacter> characters);
+
+    @Query("SELECT * FROM characters")
+    List<DisneyCharacter> getAll();
+
+    @Query("SELECT * FROM characters LIMIT :limit")
+    List<DisneyCharacter> getSublist(int limit);
+
+    @Query("SELECT COUNT(*) FROM characters")
+    int getCount();
+}
+Database: AppDatabase.java
+
+Java
+
+package com.example.disneyapp.data;
+
+import android.content.Context;
+import androidx.room.Database;
+import androidx.room.Room;
+import androidx.room.RoomDatabase;
+import com.example.disneyapp.model.DisneyCharacter;
+
+@Database(entities = {DisneyCharacter.class}, version = 1)
+public abstract class AppDatabase extends RoomDatabase {
+    private static AppDatabase INSTANCE;
+    public abstract CharacterDao characterDao();
+
+    public static synchronized AppDatabase getInstance(Context context) {
+        if (INSTANCE == null) {
+            INSTANCE = Room.databaseBuilder(context.getApplicationContext(),
+                    AppDatabase.class, "disney_db")
+                    .fallbackToDestructiveMigration()
+                    .build();
+        }
+        return INSTANCE;
+    }
+}
+3. Repository (Lógica com Executor)
+Aqui cumprimos o requisito obrigatório de usar Executor. O Repository vai buscar na internet (numa thread separada), salvar no banco e avisar quando terminar.
+
+DisneyRepository.java
+
+Java
+
+package com.example.disneyapp.data;
+
+import android.content.Context;
+import com.example.disneyapp.model.DisneyCharacter;
+import com.example.disneyapp.model.DisneyResponse;
+import com.google.gson.Gson;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class DisneyRepository {
+
+    private final CharacterDao characterDao;
+    // REQUISITO: ExecutorService para assincronismo
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Gson gson = new Gson();
+
+    public DisneyRepository(Context context) {
+        AppDatabase db = AppDatabase.getInstance(context);
+        characterDao = db.characterDao();
+    }
+
+    public interface DataCallback<T> {
+        void onSuccess(T data);
+        void onError(String error);
+    }
+
+    // Busca dados da API e salva no banco
+    public void fetchAndSaveCharacters(DataCallback<List<DisneyCharacter>> callback) {
+        executor.execute(() -> {
+            try {
+                URL url = new URL("https://api.disneyapi.dev/character");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+
+                if (conn.getResponseCode() == 200) {
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                    DisneyResponse response = gson.fromJson(reader, DisneyResponse.class);
+
+                    // Salva no banco (Persistência)
+                    if (response.data != null) {
+                        characterDao.insertAll(response.data);
+                        // Retorna os dados do banco para garantir consistência
+                        List<DisneyCharacter> savedData = characterDao.getAll();
+                        callback.onSuccess(savedData);
+                    } else {
+                        callback.onError("Nenhum dado encontrado.");
+                    }
+                } else {
+                    callback.onError("Erro na conexão: " + conn.getResponseCode());
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+                callback.onError("Exceção: " + e.getMessage());
+            }
+        });
+    }
+
+    // Busca sublista localmente (Requisito da sublista N)
+    public void getLocalSublist(int n, DataCallback<List<DisneyCharacter>> callback) {
+        executor.execute(() -> {
+            int total = characterDao.getCount();
+            if (n < 1 || n > total) {
+                callback.onError("Número inválido. O total é: " + total);
+            } else {
+                List<DisneyCharacter> sublist = characterDao.getSublist(n);
+                callback.onSuccess(sublist);
+            }
+        });
+    }
+}
+4. ViewModel
+O ViewModel remove a lógica da Activity. Ele expõe LiveData para a UI observar.
+
+MainViewModel.java
+
+Java
+
+package com.example.disneyapp.viewmodel;
+
+import android.app.Application;
+import androidx.annotation.NonNull;
+import androidx.lifecycle.AndroidViewModel;
+import androidx.lifecycle.LiveData;
+import androidx.lifecycle.MutableLiveData;
+import com.example.disneyapp.data.DisneyRepository;
+import com.example.disneyapp.model.DisneyCharacter;
+import java.util.List;
+
+public class MainViewModel extends AndroidViewModel {
+
+    private final DisneyRepository repository;
+    private final MutableLiveData<List<DisneyCharacter>> characters = new MutableLiveData<>();
+    private final MutableLiveData<String> errorMessage = new MutableLiveData<>();
+
+    public MainViewModel(@NonNull Application application) {
+        super(application);
+        repository = new DisneyRepository(application);
+    }
+
+    public LiveData<List<DisneyCharacter>> getCharacters() {
+        return characters;
+    }
+
+    public LiveData<String> getErrorMessage() {
+        return errorMessage;
+    }
+
+    public void loadDataFromApi() {
+        repository.fetchAndSaveCharacters(new DisneyRepository.DataCallback<List<DisneyCharacter>>() {
+            @Override
+            public void onSuccess(List<DisneyCharacter> data) {
+                // postValue é necessário pois estamos vindo de uma thread de background
+                characters.postValue(data);
+            }
+
+            @Override
+            public void onError(String error) {
+                errorMessage.postValue(error);
+            }
+        });
+    }
+
+    public void loadSublist(int n) {
+        repository.getLocalSublist(n, new DisneyRepository.DataCallback<List<DisneyCharacter>>() {
+            @Override
+            public void onSuccess(List<DisneyCharacter> data) {
+                characters.postValue(data);
+            }
+
+            @Override
+            public void onError(String error) {
+                errorMessage.postValue(error);
+            }
+        });
+    }
+}
+5. UI (Activity e Adapter)
+A Activity será "burra", apenas configurando o Navigation Drawer e observando o ViewModel.
+
+Adapter: CharacterAdapter.java
+
+Java
+
+package com.example.disneyapp.ui;
+
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
+import android.widget.TextView;
+import androidx.annotation.NonNull;
+import androidx.recyclerview.widget.RecyclerView;
+import com.bumptech.glide.Glide;
+import com.example.disneyapp.R;
+import com.example.disneyapp.model.DisneyCharacter;
+import java.util.List;
+
+public class CharacterAdapter extends RecyclerView.Adapter<CharacterAdapter.ViewHolder> {
+    private List<DisneyCharacter> list;
+
+    public void setList(List<DisneyCharacter> list) {
+        this.list = list;
+        notifyDataSetChanged();
+    }
+
+    @NonNull
+    @Override
+    public ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+        View view = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_character, parent, false);
+        return new ViewHolder(view);
+    }
+
+    @Override
+    public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
+        if (list != null) {
+            DisneyCharacter charac = list.get(position);
+            holder.txtName.setText(charac.name);
+            holder.txtId.setText("ID: " + charac.id);
+
+            Glide.with(holder.itemView.getContext())
+                 .load(charac.imageUrl)
+                 .circleCrop()
+                 .into(holder.imgChar);
+        }
+    }
+
+    @Override
+    public int getItemCount() {
+        return list == null ? 0 : list.size();
+    }
+
+    static class ViewHolder extends RecyclerView.ViewHolder {
+        TextView txtName, txtId;
+        ImageView imgChar;
+
+        public ViewHolder(@NonNull View itemView) {
+            super(itemView);
+            txtName = itemView.findViewById(R.id.textName);
+            txtId = itemView.findViewById(R.id.textId);
+            imgChar = itemView.findViewById(R.id.imageChar);
+        }
+    }
+}
+XML do Item (item_character.xml): Use um CardView como raiz contendo ImageView e TextViews.
+
+Lógica da Activity (MainActivity.java): Assumindo que você criou o projeto com o template "Navigation Drawer Activity".
+
+Java
+
+public class MainActivity extends AppCompatActivity {
+
+    private MainViewModel viewModel;
+    private CharacterAdapter adapter;
+    // ... binding e setup do Drawer ...
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        // ... setup padrão do binding e navigation drawer ...
+
+        // Configuração do RecyclerView
+        RecyclerView recycler = findViewById(R.id.recyclerView);
+        adapter = new CharacterAdapter();
+        recycler.setAdapter(adapter);
+
+        // Inicializa ViewModel
+        viewModel = new ViewModelProvider(this).get(MainViewModel.class);
+
+        // Observa dados (A activity apenas exibe o que o VM manda)
+        viewModel.getCharacters().observe(this, list -> {
+            adapter.setList(list);
+        });
+
+        viewModel.getErrorMessage().observe(this, msg -> {
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        });
+
+        // Botão para carregar dados da API
+        findViewById(R.id.btnLoadApi).setOnClickListener(v -> viewModel.loadDataFromApi());
+
+        // Botão para filtrar (Input Dialog)
+        findViewById(R.id.btnFilter).setOnClickListener(v -> showInputDialog());
+    }
+
+    private void showInputDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+
+        new AlertDialog.Builder(this)
+            .setTitle("Gerar Sublista")
+            .setMessage("Digite o número N de personagens:")
+            .setView(input)
+            .setPositiveButton("Filtrar", (dialog, which) -> {
+                String val = input.getText().toString();
+                if (!val.isEmpty()) {
+                    int n = Integer.parseInt(val);
+                    // A lógica de validação e busca está no ViewModel/Repo
+                    viewModel.loadSublist(n);
+                }
+            })
+            .show();
+    }
+}
